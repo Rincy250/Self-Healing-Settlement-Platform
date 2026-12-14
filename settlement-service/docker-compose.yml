@@ -1,0 +1,205 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: settlement-postgres
+    # Logical replication (wal_level=logical) is required for Debezium's
+    # pgoutput plugin to stream row changes to Kafka Connect.
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_DB: settlement_db
+      POSTGRES_USER: settlement
+      POSTGRES_PASSWORD: settlement
+    ports:
+      - "5432:5432"
+    volumes:
+      - settlement_pg:/var/lib/postgresql/data
+      # Creates the other 5 databases (ledger_db, payout_db, signal_db,
+      # reconciliation_db, aiops_db) on first boot and grants REPLICATION
+      # to the shared "settlement" user Debezium and every service use.
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U settlement -d settlement_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Single-node KRaft broker — no Zookeeper needed. PLAINTEXT is for other
+  # containers on this network; PLAINTEXT_HOST is for the host machine
+  # (IDE / mvnw runs) via localhost:29092.
+  kafka:
+    image: apache/kafka:3.7.1
+    container_name: settlement-kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
+  # Debezium's Kafka Connect distribution — connectors themselves are
+  # registered afterwards via docker/register-connectors.sh (Connect has no
+  # docker-entrypoint-initdb.d equivalent; connectors are POSTed to its
+  # REST API on :8083).
+  kafka-connect:
+    image: debezium/connect:2.7.3.Final
+    container_name: settlement-kafka-connect
+    ports:
+      - "8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: settlement-connect-cluster
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:8083/connectors | grep -q 200"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 30s
+
+  zipkin:
+    image: openzipkin/zipkin
+    container_name: settlement-zipkin
+    ports:
+      - "9411:9411"
+
+  settlement-service:
+    build: .
+    container_name: settlement-service
+    ports:
+      - "8090:8090"
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/settlement_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  ledger-service:
+    build: ../week-06-ledger-service
+    container_name: ledger-service
+    ports:
+      - "8091:8091"
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/ledger_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  payout-service:
+    build: ../week-06-payout-service
+    container_name: payout-service
+    ports:
+      - "8092:8092"
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/payout_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+      PAYOUT_FORCE_FAILURE: ${PAYOUT_FORCE_FAILURE:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+
+  signal-dispatcher-service:
+    build: ../week-06-signal-dispatcher-service
+    container_name: signal-dispatcher-service
+    ports:
+      - "8093:8093"
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/signal_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      kafka-connect:
+        condition: service_healthy
+
+  reconciliation-service:
+    build: ../week-06-reconciliation-service
+    container_name: reconciliation-service
+    ports:
+      - "8094:8094"
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/reconciliation_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+      SETTLEMENT_SERVICE_URL: http://settlement-service:8090
+      LEDGER_SERVICE_URL: http://ledger-service:8091
+      PAYOUT_SERVICE_URL: http://payout-service:8092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      settlement-service:
+        condition: service_started
+      ledger-service:
+        condition: service_started
+      payout-service:
+        condition: service_started
+
+  ai-ops-service:
+    build: ../week-06-ai-ops-service
+    container_name: ai-ops-service
+    ports:
+      - "8095:8095"
+    environment:
+      SPRING_PROFILES_ACTIVE: postgres
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/aiops_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      SETTLEMENT_SERVICE_URL: http://settlement-service:8090
+      LEDGER_SERVICE_URL: http://ledger-service:8091
+      PAYOUT_SERVICE_URL: http://payout-service:8092
+      SIGNAL_DISPATCHER_SERVICE_URL: http://signal-dispatcher-service:8093
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      settlement-service:
+        condition: service_started
+      payout-service:
+        condition: service_started
+
+volumes:
+  settlement_pg:
