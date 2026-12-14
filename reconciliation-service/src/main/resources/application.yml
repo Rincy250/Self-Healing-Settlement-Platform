@@ -1,0 +1,88 @@
+server:
+  port: 8094
+
+spring:
+  application:
+    name: reconciliation-service
+  profiles:
+    active: h2
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:29092}
+    consumer:
+      group-id: reconciliation-service
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      properties:
+        spring.json.add.type.headers: false
+        acks: all
+
+app:
+  kafka:
+    enabled: true
+  reconciliation:
+    # How often the independent sweep re-checks settlement/ledger/payout state.
+    sweep-interval-ms: ${SWEEP_INTERVAL_MS:60000}
+    # A PENDING settlement untouched longer than this is old enough to expect
+    # a ledger entry / payout to already exist.
+    stale-pending-threshold-seconds: ${STALE_PENDING_THRESHOLD_SECONDS:120}
+  services:
+    settlement-base-url: ${SETTLEMENT_SERVICE_URL:http://localhost:8090}
+    ledger-base-url: ${LEDGER_SERVICE_URL:http://localhost:8091}
+    payout-base-url: ${PAYOUT_SERVICE_URL:http://localhost:8092}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  tracing:
+    sampling:
+      probability: 1.0
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+---
+spring:
+  config:
+    activate:
+      on-profile: h2
+  datasource:
+    url: jdbc:h2:mem:reconciliationdb
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: postgres
+  datasource:
+    url: jdbc:postgresql://localhost:5432/reconciliation_db
+    username: settlement
+    password: settlement
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
